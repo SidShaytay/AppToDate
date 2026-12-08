@@ -9,6 +9,10 @@ TOOLBOX_CONTAINER="${TOOLBOX_CONTAINER:-rocm-7.2.3}"
 LLAMA_SWAP_SERVICE="${LLAMA_SWAP_SERVICE:-llama-swap.service}"
 ALLOW_DIRTY=false
 BUILD_RECORD="$APP_DIR/.updater-build"
+VULKAN_BUILD_DIR="${DEST_ROOT}/build-vulkan"
+VULKAN_APP_DIR="${HOME}/Apps/llama.cpp-vulkan"
+VULKAN_CONTAINER="${VULKAN_CONTAINER:-vulkan-build}"
+VULKAN_RECORD="$VULKAN_APP_DIR/.updater-build"
 
 info() {
     printf '%s\n' "$*"
@@ -107,12 +111,27 @@ fi
 # Compare the installed build, not just HEAD before/after pull: a previous
 # build may have failed after Git already advanced the source checkout.
 build_key="$new_rev $TOOLBOX_CONTAINER $BUILD_DIR"
+vulkan_key="$new_rev $VULKAN_CONTAINER $VULKAN_BUILD_DIR"
+rocm_current=false
+vulkan_current=false
 if [[ "$ALLOW_DIRTY" == false && -f "$BUILD_RECORD" &&
       "$(<"$BUILD_RECORD")" == "$build_key" && -x "$APP_DIR/llama-server" ]]; then
+    rocm_current=true
+fi
+if [[ "$ALLOW_DIRTY" == false && -f "$VULKAN_RECORD" &&
+      "$(<"$VULKAN_RECORD")" == "$vulkan_key" && -x "$VULKAN_APP_DIR/llama-server" ]]; then
+    vulkan_current=true
+fi
+if [[ "$rocm_current" == true && "$vulkan_current" == true ]]; then
     toolbox run -c "$TOOLBOX_CONTAINER" "$APP_DIR/llama-server" --version
-    info "installed llama.cpp is already up to date; skipping build and restart"
+    toolbox run -c "$VULKAN_CONTAINER" "$VULKAN_APP_DIR/llama-server" --version
+    info "installed ROCm and Vulkan llama.cpp builds are already up to date; skipping build and restart"
     exit 0
 fi
+
+if [[ "$rocm_current" == true ]]; then
+    info "ROCm build is already up to date; skipping it"
+else
 
 # Invalidate before attempting an install, including explicit dirty builds.
 rm -f "$BUILD_RECORD"
@@ -152,11 +171,45 @@ rsync -a --delete "$BUILD_DIR/bin/" "$APP_DIR/"
 info "installed llama-server:"
 toolbox run -c "$TOOLBOX_CONTAINER" "$APP_DIR/llama-server" --version
 
-info "restarting $LLAMA_SWAP_SERVICE"
-systemctl --user restart "$LLAMA_SWAP_SERVICE"
-systemctl --user is-active --quiet "$LLAMA_SWAP_SERVICE"
-
 if [[ "$ALLOW_DIRTY" == false ]]; then
     printf '%s\n' "$build_key" > "$BUILD_RECORD"
 fi
+fi  # end ROCm build
+
+# Vulkan (RADV) build of the same commit, served by llama-swap routes that
+# use ~/Apps/llama.cpp-vulkan. Built in its own toolbox with the Vulkan SDK.
+if [[ "$vulkan_current" == true ]]; then
+    info "Vulkan build is already up to date; skipping it"
+elif ! toolbox list -c 2>/dev/null | awk 'NR>1 {print $2}' | grep -qx "$VULKAN_CONTAINER"; then
+    printf 'warning: toolbox %s not found; Vulkan build skipped and may now lag ROCm\n' "$VULKAN_CONTAINER" >&2
+else
+    rm -f "$VULKAN_RECORD"
+    info "building Vulkan llama.cpp in toolbox $VULKAN_CONTAINER -> $VULKAN_BUILD_DIR"
+    mkdir -p "$VULKAN_BUILD_DIR" "$VULKAN_APP_DIR"
+    toolbox run -c "$VULKAN_CONTAINER" \
+        env SRC_DIR="$SRC_DIR" BUILD_DIR="$VULKAN_BUILD_DIR" \
+        bash -lc '
+            set -Eeuo pipefail
+            cmake --fresh -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja \
+                -DGGML_VULKAN=ON \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DBUILD_SHARED_LIBS=ON
+            cmake --build "$BUILD_DIR" --config Release --parallel "$(nproc)"
+        '
+    if [[ ! -x "$VULKAN_BUILD_DIR/bin/llama-server" ]]; then
+        printf 'error: expected built Vulkan llama-server missing: %s\n' "$VULKAN_BUILD_DIR/bin/llama-server" >&2
+        exit 1
+    fi
+    info "syncing Vulkan build output into $VULKAN_APP_DIR"
+    rsync -a --delete "$VULKAN_BUILD_DIR/bin/" "$VULKAN_APP_DIR/"
+    info "installed Vulkan llama-server:"
+    toolbox run -c "$VULKAN_CONTAINER" "$VULKAN_APP_DIR/llama-server" --version
+    if [[ "$ALLOW_DIRTY" == false ]]; then
+        printf '%s\n' "$vulkan_key" > "$VULKAN_RECORD"
+    fi
+fi
+
+info "restarting $LLAMA_SWAP_SERVICE"
+systemctl --user restart "$LLAMA_SWAP_SERVICE"
+systemctl --user is-active --quiet "$LLAMA_SWAP_SERVICE"
 info "done"
